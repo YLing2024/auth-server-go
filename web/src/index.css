@@ -119,3 +119,37 @@ body {
     max-width: 100%;
   }
 }
+
+/* 扫码登录：二维码居中、状态文案与提示保持卡片内边距 */
+.qr-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-top: 4px;
+}
+
+.qr-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 196px;
+}
+
+.qr-code {
+  max-width: 100%;
+  height: auto;
+}
+
+.qr-hint {
+  display: block;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.qr-secret {
+  margin: 0;
+  text-align: center;
+  font-size: 12px;
+}

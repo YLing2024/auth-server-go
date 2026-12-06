@@ -1,11 +1,12 @@
 /**
- * 认证中心的两个并列视图：登录表单与裸访问时的「已登录」状态页。
+ * 认证中心的视图：登录表单（动态码 / 扫码两个 Tab）、裸访问时的「已登录」状态页，
+ * 以及手机扫码后的确认页。
  *
- * 分流规则在 auth-logic.ts：URL 出现 client_id / redirect_uri / state /
- * redirect 任一参数时完全沿用登录视图，绝不探测会话；只有裸访问才请求
- * /api/me，已登录显示账号与时间，未登录显示登录表单。
+ * 分流规则在 auth-logic.ts：URL 带 #qr=<ticket> 时进入扫码确认页；出现
+ * client_id / redirect_uri / state / redirect 任一参数时完全沿用登录视图，绝不探测
+ * 会话；只有裸访问才请求 /api/me，已登录显示账号与时间，未登录显示登录表单。
  *
- * 状态页只展示用户名与时间，不展示 token、sessionId 或 Cookie 值。
+ * 状态页与二维码面板只展示用户名、时间与二维码，不展示 token、sessionId 或 Cookie 值。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef } from 'react';
@@ -22,6 +23,7 @@ import {
   Segmented,
   Spin,
   Steps,
+  Tabs,
   Typography,
   theme,
 } from 'antd';
@@ -35,10 +37,12 @@ import {
   hasOidcParams,
   isSessionExpired,
   landingView,
+  parseQrTicket,
   resolveRedirect,
 } from './auth-logic';
 import type { MeInfo } from './auth-logic';
 import { deviceFingerprintHeaders } from './fingerprint';
+import { QrConfirmPage, QrLoginPanel } from './qr-login';
 import {
   applyTheme,
   resolveTheme,
@@ -106,12 +110,21 @@ function CardHeader({ mode }: { mode: ThemeMode }) {
 type LoginData = { token?: string; code?: string; retryAfter?: number; message?: string };
 type SetupData = { secret?: string; otpauthUri?: string; message?: string };
 
+type TotpLoginFormProps = {
+  /** 登录成功后的令牌回调：登录页用它按 redirect 回跳，扫码确认页用它留在本页。 */
+  onSuccess: (token: string) => void;
+};
+
 /**
- * 登录表单。URL 带 OIDC 参数时永远走这里，行为与改造前一致。
+ * 动态码登录表单。
  *
- * @param mode 主题模式；登录成功后按 redirect 参数回跳，本组件不读取 Cookie。
+ * 登录页的第一个 Tab 与手机扫码确认页共用同一份表单与校验逻辑；「记住我」、
+ * 首次绑定引导、限速提示等行为与改造前一致，唯一区别是成功后的令牌交给
+ * 调用方处理，而不是本组件直接跳转。
+ *
+ * @param onSuccess 拿到会话令牌后的回调
  */
-function LoginPage({ mode }: { mode: ThemeMode }) {
+export function TotpLoginForm({ onSuccess }: TotpLoginFormProps) {
   const { token } = theme.useToken();
   const inputRef = useRef<ComponentRef<typeof Input.OTP>>(null);
   const [code, setCode] = useState('');
@@ -163,7 +176,7 @@ function LoginPage({ mode }: { mode: ThemeMode }) {
       });
       const data = (await res.json().catch(() => ({}))) as LoginData;
       if (data && data.token) {
-        redirectWithToken(data.token);
+        onSuccess(data.token);
         return;
       }
       if (res.status === 403 && data && data.code === 'totp_setup_required') {
@@ -186,112 +199,145 @@ function LoginPage({ mode }: { mode: ThemeMode }) {
   }
 
   return (
+    <>
+      <Form.Item
+        label="Authenticator Code"
+        layout="vertical"
+        style={{ marginBottom: 0 }}
+      >
+        <Input.OTP
+          key={otpKey}
+          ref={inputRef}
+          // 空格是 OTP 内部空格的占位符，formatter 必须保留它，否则中间格的编辑位置会被压掉
+          formatter={(value) => value.replace(/[^\d ]/g, '')}
+          // onInput 每格变化都给 cells（onChange 只在填满时触发），用它同步 code 以支持回车校验
+          onInput={(cells) => setCode(cells.join('').replace(/\s/g, ''))}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              login();
+            }
+          }}
+          length={6}
+          inputMode="numeric"
+          disabled={loading}
+          autoFocus
+          size="large"
+        />
+      </Form.Item>
+
+      <div className="auth-remember">
+        <Checkbox checked={remember} onChange={(e) => setRemember(e.target.checked)}>
+          记住我
+        </Checkbox>
+        <Typography.Text type="secondary" className="auth-remember-hint">
+          不勾选：15 分钟后自动退出；勾选：7 天内免登录
+        </Typography.Text>
+      </div>
+
+      {error ? (
+        <Alert
+          type="error"
+          showIcon={false}
+          closable={false}
+          message={error}
+          style={{ marginTop: 16 }}
+        />
+      ) : null}
+
+      <Button
+        type="primary"
+        block
+        loading={loading}
+        onClick={login}
+        style={{ marginTop: 32, height: 44 }}
+      >
+        Login
+      </Button>
+
+      {setup ? (
+        <div
+          style={{
+            marginTop: 28,
+            borderTop: `1px solid ${token.colorBorderSecondary}`,
+            paddingTop: 22,
+          }}
+        >
+          <Alert
+            type="info"
+            showIcon={false}
+            message="首次使用 · 绑定身份验证器"
+            style={{ marginBottom: 14 }}
+          />
+          <Steps
+            direction="vertical"
+            size="small"
+            current={-1}
+            items={[
+              { title: '复制下方密钥，或点击 otpauth 链接添加' },
+              { title: '在 Google Authenticator / Authy / 1Password 中新建条目' },
+              { title: '回到本页输入 6 位动态码完成登录' },
+            ]}
+          />
+          <Typography.Paragraph
+            code
+            copyable={{ text: setup.secret }}
+            style={{ wordBreak: 'break-all', marginTop: 14, marginBottom: 10 }}
+          >
+            {setup.secret}
+          </Typography.Paragraph>
+          {setup.otpauthUri ? (
+            <Typography.Link href={setup.otpauthUri} target="_blank" rel="noopener">
+              添加 otpauth:// 条目
+            </Typography.Link>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * 登录页：动态码与扫码两个 Tab。
+ *
+ * 默认选中动态码，保持老用户的肌肉记忆；扫码面板只在 Tab 激活时挂载，
+ * 避免未使用的页面在后台不断创建票据。
+ *
+ * @param mode 主题模式
+ */
+function LoginPage({ mode }: { mode: ThemeMode }) {
+  const { token } = theme.useToken();
+  const [tab, setTab] = useState('totp');
+  return (
     <div
       className="auth-root"
       style={{ background: token.colorBgLayout, color: token.colorText }}
     >
       <Card className="auth-card" bordered>
         <CardHeader mode={mode} />
-        <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 44 }}>
+        <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
           Single Sign-On
         </Typography.Text>
 
-        <Form.Item
-          label="Authenticator Code"
-          layout="vertical"
-          style={{ marginBottom: 0 }}
-        >
-          <Input.OTP
-            key={otpKey}
-            ref={inputRef}
-            // 空格是 OTP 内部空格的占位符，formatter 必须保留它，否则中间格的编辑位置会被压掉
-            formatter={(value) => value.replace(/[^\d ]/g, '')}
-            // onInput 每格变化都给 cells（onChange 只在填满时触发），用它同步 code 以支持回车校验
-            onInput={(cells) => setCode(cells.join('').replace(/\s/g, ''))}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                login();
-              }
-            }}
-            length={6}
-            inputMode="numeric"
-            disabled={loading}
-            autoFocus
-            size="large"
-          />
-        </Form.Item>
-
-        <div className="auth-remember">
-          <Checkbox checked={remember} onChange={(e) => setRemember(e.target.checked)}>
-            记住我
-          </Checkbox>
-          <Typography.Text type="secondary" className="auth-remember-hint">
-            不勾选：15 分钟后自动退出；勾选：7 天内免登录
-          </Typography.Text>
-        </div>
-
-        {error ? (
-          <Alert
-            type="error"
-            showIcon={false}
-            closable={false}
-            message={error}
-            style={{ marginTop: 16 }}
-          />
-        ) : null}
-
-        <Button
-          type="primary"
-          block
-          loading={loading}
-          onClick={login}
-          style={{ marginTop: 32, height: 44 }}
-        >
-          Login
-        </Button>
-
-        {setup ? (
-          <div
-            style={{
-              marginTop: 28,
-              borderTop: `1px solid ${token.colorBorderSecondary}`,
-              paddingTop: 22,
-            }}
-          >
-            <Alert
-              type="info"
-              showIcon={false}
-              message="首次使用 · 绑定身份验证器"
-              style={{ marginBottom: 14 }}
-            />
-            <Steps
-              direction="vertical"
-              size="small"
-              current={-1}
-              items={[
-                { title: '复制下方密钥，或点击 otpauth 链接添加' },
-                { title: '在 Google Authenticator / Authy / 1Password 中新建条目' },
-                { title: '回到本页输入 6 位动态码完成登录' },
-              ]}
-            />
-            <Typography.Paragraph
-              code
-              copyable={{ text: setup.secret }}
-              style={{ wordBreak: 'break-all', marginTop: 14, marginBottom: 10 }}
-            >
-              {setup.secret}
-            </Typography.Paragraph>
-            {setup.otpauthUri ? (
-              <Typography.Link href={setup.otpauthUri} target="_blank" rel="noopener">
-                添加 otpauth:// 条目
-              </Typography.Link>
-            ) : null}
-          </div>
-        ) : null}
+        <Tabs
+          activeKey={tab}
+          onChange={setTab}
+          items={[
+            {
+              key: 'totp',
+              label: '动态码',
+              children: <TotpLoginForm onSuccess={redirectWithToken} />,
+            },
+            {
+              key: 'qr',
+              label: '扫码',
+              children: tab === 'qr' ? <QrLoginPanel onToken={redirectWithToken} /> : null,
+            },
+          ]}
+        />
 
         <Typography.Text
           type="secondary"
-          style={{ display: 'block', textAlign: 'center', marginTop: 36 }}
+          style={{ display: 'block', textAlign: 'center', marginTop: 24 }}
         >
           Home Auth
         </Typography.Text>
@@ -432,16 +478,22 @@ function CheckingPage({ mode }: { mode: ThemeMode }) {
 /**
  * 视图分流：先按 URL 参数判定，再按会话状态渲染。
  *
+ * #qr=<ticket> 直接进入确认页（页面自己判断手机是否登录）；其余按 OIDC 参数与
+ * /api/me 结果决定登录表单、已登录页或探测中。
+ *
  * @param mode 主题模式
  */
 function AuthLanding({ mode }: { mode: ThemeMode }) {
   const { message } = AntApp.useApp();
   const [search] = useState(() => (typeof window === 'undefined' ? '' : window.location.search));
-  const oidcFlow = hasOidcParams(search);
+  const [hash] = useState(() => (typeof window === 'undefined' ? '' : window.location.hash));
+  const qrTicket = parseQrTicket(hash, search);
+  const oidcFlow = hasOidcParams(search, hash);
   const [me, setMe] = useState<MeInfo | undefined>(undefined);
 
   useEffect(() => {
-    if (oidcFlow) return;
+    // OIDC 流程与扫码确认页各自处理登录，不做裸访问的会话探测。
+    if (oidcFlow || qrTicket) return;
     let alive = true;
     const controller = new AbortController();
     fetch('/api/me', {
@@ -462,7 +514,7 @@ function AuthLanding({ mode }: { mode: ThemeMode }) {
       alive = false;
       controller.abort();
     };
-  }, [oidcFlow]);
+  }, [oidcFlow, qrTicket]);
 
   const onExpired = useCallback(() => {
     setMe({ authenticated: false });
@@ -485,7 +537,15 @@ function AuthLanding({ mode }: { mode: ThemeMode }) {
     }
   }, [message]);
 
-  const view = landingView(search, me ? me.authenticated === true : null);
+  const view = landingView(search, me ? me.authenticated === true : null, hash);
+  if (view === 'qr' && qrTicket) {
+    return (
+      <QrConfirmPage
+        ticket={qrTicket}
+        renderLogin={(onSignedIn) => <TotpLoginForm onSuccess={onSignedIn} />}
+      />
+    );
+  }
   if (view === 'checking') return <CheckingPage mode={mode} />;
   if (view === 'signed-in' && me) {
     return <SignedInPage mode={mode} me={me} onLogout={onLogout} onExpired={onExpired} />;
