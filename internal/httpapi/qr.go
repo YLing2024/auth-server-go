@@ -30,16 +30,16 @@ import (
 )
 
 const (
-	// qrTicketTTL is the fixed ticket lifetime from §1 of the requirements: long
-	// enough for a phone to unlock and confirm, short enough that a leaked QR
-	// image is useless after two minutes. It is deliberately not configurable so
-	// the desktop countdown and the SSE fallback stay in sync with Redis.
+	// qrTicketTTL is the fixed ticket lifetime: long enough for a phone to unlock
+	// and confirm, short enough that a leaked QR image is useless after two
+	// minutes. It is deliberately not configurable so the desktop countdown and
+	// the SSE fallback stay in sync with Redis.
 	qrTicketTTL = 120 * time.Second
-	// qrSSLLimit is the SSE safety net: ticket TTL plus ten seconds of slack for
-	// clock skew between the create and the subscription. When nothing was pushed
-	// by then the record has certainly expired, so the stream emits "expired" and
-	// closes instead of hanging forever.
-	qrSSLLimit = qrTicketTTL + 10*time.Second
+	// qrStreamLimit is the SSE safety net: ticket TTL plus ten seconds of slack
+	// for clock skew between the create and the subscription. When nothing was
+	// pushed by then the record has certainly expired, so the stream emits
+	// "expired" and closes instead of hanging forever.
+	qrStreamLimit = qrTicketTTL + 10*time.Second
 	// qrHeartbeat is the SSE comment interval. Twenty seconds stays below the
 	// common 30–60s idle timeout of proxies and mobile NAT, which would otherwise
 	// silently drop a quiet connection.
@@ -50,6 +50,10 @@ const (
 	qrUserAgentMax = 300
 	// qrTicketKeyPrefix namespaces ticket records in Redis DB 0 next to sessions.
 	qrTicketKeyPrefix = "qr:ticket:"
+	// qrIssuerAuthPath is the fragment path the phone page recognises. The QR
+	// content is the configured issuer plus this suffix; the host is never
+	// hard-coded.
+	qrIssuerAuthPath = "/auth#qr="
 
 	qrStatusPending   = "pending"
 	qrStatusScanned   = "scanned"
@@ -75,10 +79,10 @@ type qrPeer struct {
 
 // qrTicket is the JSON value stored at qr:ticket:<sha256(ticket)>.
 //
-// token is the one field not listed in the requirements' §1 schema: §2.5 hands
-// the token to the desktop with GETDEL on this same key, which is only possible
-// if the confirmed record carries it. It is written at confirm time, never
-// serialised into any HTTP response except /api/qr/token, and never logged.
+// token is not part of the plain ticket schema: the desktop picks it up with
+// GETDEL on this same key, which is only possible if the confirmed record
+// carries it. It is written at confirm time, never serialised into any HTTP
+// response except /api/qr/token, and never logged.
 type qrTicket struct {
 	Ticket    string `json:"ticket"`
 	Listen    string `json:"listen"`
@@ -258,8 +262,6 @@ func qrAuditID(ticket string) string {
 	return ticket[:8]
 }
 
-const qrIssuerAuthPath = "/auth#qr="
-
 // handleQrCreate creates a pending ticket for the desktop login page.
 func (s *Server) handleQrCreate(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
@@ -378,7 +380,7 @@ func (s *Server) handleQrEvents(w http.ResponseWriter, r *http.Request) {
 
 	heartbeat := time.NewTicker(qrHeartbeat)
 	defer heartbeat.Stop()
-	deadline := time.NewTimer(qrSSLLimit)
+	deadline := time.NewTimer(qrStreamLimit)
 	defer deadline.Stop()
 
 	for {

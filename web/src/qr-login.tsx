@@ -125,7 +125,6 @@ export function QrLoginPanel({ onToken }: QrLoginPanelProps) {
   const [session, setSession] = useState<QrSession | null>(null);
   const [status, setStatus] = useState<QrPanelStatus>('creating');
   const [detail, setDetail] = useState('');
-  const [expiresIn, setExpiresIn] = useState(120);
   const autoRefreshes = useRef(0);
   const sessionRef = useRef<QrSession | null>(null);
   const esRef = useRef<EventSource | null>(null);
@@ -247,7 +246,6 @@ export function QrLoginPanel({ onToken }: QrLoginPanelProps) {
         current = { ticket: data.ticket, listenKey: data.listenKey, qrContent: data.qrContent };
         sessionRef.current = current;
         setSession(current);
-        setExpiresIn(data.expiresIn ?? 120);
         connect(data.ticket, data.listenKey);
       } catch {
         if (!disposed) {
@@ -328,7 +326,7 @@ export function QrLoginPanel({ onToken }: QrLoginPanelProps) {
       ) : null}
 
       <Typography.Text type="secondary" className="qr-hint">
-        二维码 {expiresIn} 秒内有效；也可以切回「动态码」用验证器登录
+        二维码 2 分钟内有效；也可以切回「动态码」用验证器登录
       </Typography.Text>
       {session ? (
         <Typography.Paragraph className="qr-secret" style={{ color: token.colorTextTertiary }}>
@@ -379,7 +377,6 @@ export function QrConfirmPage({ ticket, renderLogin }: QrConfirmPageProps) {
   const { token } = theme.useToken();
   const [phase, setPhase] = useState<QrConfirmPhase>('checking');
   const [desktop, setDesktop] = useState<{ ua: string; ip: string; location: string } | null>(null);
-  const [expiresIn, setExpiresIn] = useState<number | null>(null);
   const [remember, setRemember] = useState(false);
   const [error, setError] = useState('');
   const [canConfirm, setCanConfirm] = useState(false);
@@ -403,7 +400,6 @@ export function QrConfirmPage({ ticket, renderLogin }: QrConfirmPageProps) {
             ip: data.desktop?.ip ?? '',
             location: data.desktop?.location ?? '',
           });
-          setExpiresIn(data.expiresIn ?? null);
           setPhase('ready');
           return;
         }
@@ -560,11 +556,6 @@ export function QrConfirmPage({ ticket, renderLogin }: QrConfirmPageProps) {
                   ? '确认登录'
                   : '确认登录（2 秒后可点）'}
             </Button>
-            {expiresIn !== null ? (
-              <Typography.Text type="secondary" style={{ textAlign: 'center' }}>
-                二维码剩余 {expiresIn} 秒
-              </Typography.Text>
-            ) : null}
           </Space>
         ) : null}
 

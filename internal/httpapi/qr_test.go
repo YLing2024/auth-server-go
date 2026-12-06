@@ -663,6 +663,9 @@ func TestQrEventsAlreadyConfirmedImmediate(t *testing.T) {
 	phone := seedSession(t, s, fake)
 	create := createTicket(t, s)
 	scanAndConfirm(t, s, phone, create)
+	fake.mu.Lock()
+	record := fake.strings[qrTicketKey(create.Ticket)]
+	fake.mu.Unlock()
 
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -676,6 +679,13 @@ func TestQrEventsAlreadyConfirmedImmediate(t *testing.T) {
 		want := "event: confirmed\ndata: {\"status\":\"confirmed\"}\n\n"
 		if rec.Body.String() != want {
 			t.Fatalf("events body = %q, want %q", rec.Body.String(), want)
+		}
+		var recTicket qrTicket
+		if err := json.Unmarshal([]byte(record), &recTicket); err != nil || recTicket.Token == "" {
+			t.Fatalf("confirmed record has no token: %q", record)
+		}
+		if strings.Contains(rec.Body.String(), recTicket.Token) {
+			t.Fatal("SSE frame leaked the session token")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("SSE handler hung on an already-confirmed ticket")
