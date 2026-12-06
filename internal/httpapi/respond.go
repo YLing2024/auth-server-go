@@ -113,6 +113,42 @@ type moduleLoginBody struct {
 	ExpiresIn string `json:"expiresIn"`
 }
 
+// QR login response bodies. They are structs for the same key-order reason as
+// the legacy bodies above: the documented JSON examples list fields in a fixed
+// order, while Go sorts map keys. qrDesktopBody.ua carries the converted device
+// name (deviceNameFromUA), never the raw user agent.
+type qrCreateBody struct {
+	Ticket    string `json:"ticket"`
+	ListenKey string `json:"listenKey"`
+	ExpiresIn int    `json:"expiresIn"`
+	QRContent string `json:"qrContent"`
+}
+
+type qrDesktopBody struct {
+	UA       string `json:"ua"`
+	IP       string `json:"ip"`
+	Location string `json:"location"`
+}
+
+type qrScanBody struct {
+	Status    string        `json:"status"`
+	Desktop   qrDesktopBody `json:"desktop"`
+	ExpiresIn int           `json:"expiresIn"`
+}
+
+type qrStatusBody struct {
+	Status string `json:"status"`
+}
+
+type qrTokenBody struct {
+	Token     string `json:"token"`
+	ExpiresIn int    `json:"expiresIn"`
+}
+
+type qrOKBody struct {
+	OK bool `json:"ok"`
+}
+
 // bodyString returns a body field only when it is a single string.
 func bodyString(body map[string]any, key string) string {
 	v, ok := body[key].(string)

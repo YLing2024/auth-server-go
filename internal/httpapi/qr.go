@@ -96,42 +96,6 @@ type qrTicket struct {
 	Token     string `json:"token,omitempty"`
 }
 
-// Response bodies. They are structs rather than maps because Go sorts map keys
-// while the documented JSON examples list fields in a fixed order.
-type qrCreateBody struct {
-	Ticket    string `json:"ticket"`
-	ListenKey string `json:"listenKey"`
-	ExpiresIn int    `json:"expiresIn"`
-	QRContent string `json:"qrContent"`
-}
-
-// qrDesktopBody is what the phone shows about the waiting desktop. UA holds the
-// converted device name (deviceNameFromUA), never the raw user agent.
-type qrDesktopBody struct {
-	UA       string `json:"ua"`
-	IP       string `json:"ip"`
-	Location string `json:"location"`
-}
-
-type qrScanBody struct {
-	Status    string        `json:"status"`
-	Desktop   qrDesktopBody `json:"desktop"`
-	ExpiresIn int           `json:"expiresIn"`
-}
-
-type qrStatusBody struct {
-	Status string `json:"status"`
-}
-
-type qrTokenBody struct {
-	Token     string `json:"token"`
-	ExpiresIn int    `json:"expiresIn"`
-}
-
-type qrOKBody struct {
-	OK bool `json:"ok"`
-}
-
 // qrTicketKey is the Redis key for a ticket. Only the hash is stored as the key
 // so a Redis dump does not leak live QR contents (the plaintext ticket still has
 // to live in the value for comparison, see §1).
