@@ -85,7 +85,16 @@ func deviceNameFromUA(ua string) string {
 // registerSessionMeta records the device metadata for a fresh login and kicks
 // off the asynchronous location lookup.
 func (s *Server) registerSessionMeta(ctx context.Context, token, deviceName, ua string, r *http.Request, remember bool) error {
-	ip := clientIP(r)
+	return s.registerSessionMetaWithOrigin(ctx, token, deviceName, ua, clientIP(r), remember, "")
+}
+
+// registerSessionMetaWithOrigin is registerSessionMeta with an explicit client
+// address and an optional session source tag. QR login needs both: the session
+// belongs to the desktop, so its metadata must carry the desktop's UA/IP even
+// though the confirming request arrives from the phone; source "qr" lets the
+// device list tell scanned sessions apart. source "" (a normal login) writes no
+// field at all, keeping older records and readers untouched.
+func (s *Server) registerSessionMetaWithOrigin(ctx context.Context, token, deviceName, ua, ip string, remember bool, source string) error {
 	if deviceName == "" {
 		deviceName = deviceNameFromUA(ua)
 	}
@@ -111,6 +120,9 @@ func (s *Server) registerSessionMeta(ctx context.Context, token, deviceName, ua 
 		"createdAt":  nowStr,
 		"lastSeenAt": nowStr,
 		"remember":   rememberFlag(remember),
+	}
+	if source != "" {
+		fields["source"] = source
 	}
 	if err := c.HSet(ctx, hashKey, fields).Err(); err != nil {
 		return err
@@ -156,8 +168,14 @@ func (s *Server) revokeSession(ctx context.Context, token string) (string, strin
 // fingerprint. Metadata-less legacy sessions are skipped; failures are ignored
 // by the caller.
 func (s *Server) dedupSameDeviceSessions(ctx context.Context, newToken string, r *http.Request) error {
-	ip := clientIP(r)
-	ua := truncateRunes(r.Header.Get("User-Agent"), 300)
+	return s.dedupSameDeviceSessionsWithOrigin(ctx, newToken, clientIP(r), truncateRunes(r.Header.Get("User-Agent"), 300))
+}
+
+// dedupSameDeviceSessionsWithOrigin is dedupSameDeviceSessions with the origin
+// supplied by the caller. QR login must compare against the desktop's address and
+// UA: passing the phone request would revoke the phone's own session (same IP and
+// UA as the confirming request) while leaving the desktop's stale session alive.
+func (s *Server) dedupSameDeviceSessionsWithOrigin(ctx context.Context, newToken, ip, ua string) error {
 	members, err := s.store.Client().SMembers(ctx, sessionIndexKey).Result()
 	if err != nil {
 		return err

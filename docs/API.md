@@ -17,6 +17,7 @@
 | 公开 | 无 | `/auth`、`/config.js`、`/api/login`、`/api/totp/setup`、OIDC discovery/jwks | 见各端点 |
 | 会话令牌 | `?token=` / `X-Auth-Token` / `Authorization: Bearer <64 位十六进制会话令牌>`；`/api/me`、`/api/logout` 另接受 `HomeAuth` Cookie | `/api/verify`、`/api/me`、`/api/logout`、`/api/sessions*`、`/api/totp/reset|confirm` | `401 {"code":"unauthorized"}` |
 | 内部令牌 | `X-Internal-Token: <INTERNAL_TOKEN_FILE 内容>` | `/api/internal/*` | `401 {"code":"unauthorized"}` |
+| 二维码票据 | `?ticket=<64hex>` + `?listen=<64hex>`（`listen` 只在 create 响应中出现一次） | `/api/qr/events`、`/api/qr/token`、`/api/qr/close` | `401 {"code":"invalid_listen_key"}` |
 | OIDC | 客户端凭证 / PKCE / Bearer access_token | OIDC 端点 | OAuth 错误码，见各端点 |
 
 - 会话令牌形如 `^[a-f0-9]{64}$`；`/api/verify` 额外兼容首方 SSO 令牌（43 字符）与接口令牌。
@@ -110,6 +111,12 @@ curl -s -X POST http://localhost:19260/api/login \
 | POST | `/api/totp/login` | 公开 + IP/设备/指纹限速 | 旧模块：签发 HS256 JWT |
 | POST | `/api/setup` | 公开（仅首启） | 旧模块别名 |
 | POST | `/api/reset` | Bearer JWT | 旧模块别名 |
+| POST | `/api/qr/create` | 公开 + IP 限速 | 创建扫码登录票据 |
+| GET | `/api/qr/events` | 票据 + `listen` 密钥 | SSE 推送票据状态 |
+| POST | `/api/qr/scan` | 会话令牌或 `HomeAuth` Cookie | 手机标记「已扫码」 |
+| POST | `/api/qr/confirm` | 会话令牌或 `HomeAuth` Cookie | 手机确认并签发桌面会话 |
+| GET | `/api/qr/token` | 票据 + `listen` 密钥 + 桌面 UA | 一次性领取会话令牌 |
+| POST | `/api/qr/close` | 票据 + `listen` 密钥 | 桌面注销票据 |
 | GET | `/api/internal/sessions` | 内部令牌 | 按 `sub` 列出设备会话 |
 | PUT | `/api/internal/sessions/{id}/name` | 内部令牌 | 重命名设备 |
 | DELETE | `/api/internal/sessions/{id}` | 内部令牌 | 踢下线 |
@@ -126,7 +133,7 @@ curl -s -X POST http://localhost:19260/api/login \
 | GET | `/assets/` | 公开 | 登录页构建产物静态资源 |
 | ANY | `/` | 公开 | 兜底 404 |
 
-> 说明：方法回退与未匹配路由**逐行复刻**旧 Express 实现，规则与实测对照表见 §5
+> 说明：方法回退与未匹配路由**逐行复刻**旧 Express 实现，规则与实测对照表见 §6
 > 「方法回退与未匹配路由」。简言之：HEAD 跟随 GET；动词错误或路径未匹配返回 Express 默认 404 HTML
 > 页（不是 `405`）；OPTIONS 分两级回退（模块路由 200，其余 204）。
 
@@ -350,7 +357,210 @@ IP 维度沿用模块原实现（按 peer IP，60s/300s/900s），并与 `/api/l
 
 `/api/totp/reset` 的旧模块路由：需 Bearer JWT，重新生成正式 secret。
 
-## 3. 内部接口（`X-Internal-Token`）
+## 3. 扫码登录（QR Login）
+
+PC 端展示二维码，已登录的手机扫码并**显式确认**后，PC 端取得会话令牌。扫码本身不是登录：
+`pending → scanned → confirmed` 三态缺一不可，`confirm` 之前的任何请求都不会签发会话。
+
+会话令牌的签发复用 `POST /api/login` 的同一组原语（`newSessionToken`、`SET <token> <subject> <TTL>`、
+`registerSessionMeta`、`dedupSameDeviceSessions`），因此扫码会话与 TOTP 会话在 Redis 中完全同构，
+后续一律走既有的 `/authorize?token=` → OIDC → 网关路径，本功能不新增任何 OIDC 分支。
+
+实现约束：
+
+- 令牌**不经过 SSE**。`/api/qr/events` 只推 `{"status":"…"}`，令牌由 `/api/qr/token` 单独下发并原子删除票据。
+- 票据记录在 Redis `qr:ticket:<sha256(ticket)>`，TTL 固定 120 秒；`scan`/`confirm` 用 `KEEPTTL` 更新，
+  不延长票据寿命。
+- `listen` 密钥是桌面的私有凭据，只在 create 响应中出现一次；服务端只保存其 sha256，比较用恒时算法。
+- 票据明文出现在二维码里，属于公开信息；真正防止被他人领走令牌的是 `listen` 密钥与桌面 UA 绑定。
+
+### POST /api/qr/create
+
+桌面登录页调用，创建 `pending` 票据。
+
+- 鉴权：公开。
+- 限流：复用 `/api/login` 的 IP 维度计数（`s.appLimiter` 同一组阈值 60s/300s/900s）。命中锁定返回 `429`；
+  创建票据本身不计失败次数。
+- 请求体：无（空体、任意 Content-Type 均可）。
+- 响应字段：
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `ticket` | string | 64 位小写十六进制票据明文（出现在二维码里） |
+| `listenKey` | string | 64 位小写十六进制私有订阅密钥，仅本响应返回 |
+| `expiresIn` | number | 票据有效期秒数，固定 `120` |
+| `qrContent` | string | `<ISSUER>/auth#qr=<ticket>`，前缀来自配置，不硬编码域名 |
+
+```bash
+curl -s -X POST 'http://localhost:19260/api/qr/create' \
+  -H 'User-Agent: Mozilla/5.0 (X11; Linux x86_64) Chrome/124.0.0.0'
+```
+
+```json
+{"ticket":"<64hex>","listenKey":"<64hex>","expiresIn":120,"qrContent":"http://localhost:19260/auth#qr=<64hex>"}
+```
+
+| 状态 | `code` | 语义 |
+|---|---|---|
+| 429 | `rate_limited` | 该 IP 处于登录锁定阶梯中，`retryAfter` 为剩余秒数 |
+| 503 | `redis_unavailable` | 会话存储不可用 |
+
+副作用：写 `qr:ticket:<sha256(ticket)>`（`desktop.ua` 截断 300 字符、`desktop.ip` 取真实客户端 IP）。
+幂等性：每次调用都生成新票据，不复用、不覆盖旧票据。
+
+### GET /api/qr/events?ticket=&lt;t&gt;&listen=&lt;k&gt;
+
+SSE 长连接，推送票据状态。
+
+- 鉴权：`sha256(listen)` 必须等于记录中的 `listen`，否则 `401 invalid_listen_key`。
+- 参数：`ticket`（query，必填，64 位十六进制）、`listen`（query，必填，create 返回的明文密钥）。
+- 响应头：`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-store`、
+  `Connection: keep-alive`、`X-Accel-Buffering: no`。
+- 事件格式（`event:` + `data:` + 空行）：
+
+```text
+event: scanned
+data: {"status":"scanned"}
+
+```
+
+- 推送事件：`pending`（建连时一次）、`scanned`、`confirmed`、`expired`。
+- **先查后等**：先读一次状态，已 `scanned`/`confirmed` 立即推送并结束；否则注册订阅后再读一次，
+  覆盖注册窗口内落地的事件，仍为 `pending` 才进入等待。
+- 心跳：每 20 秒写一行 `: keepalive` 注释行。
+- 结束条件：`confirmed`/`expired`、客户端断开、建连后 130 秒兜底超时（推 `expired` 后关闭）。
+
+```bash
+curl -N 'http://localhost:19260/api/qr/events?ticket=<64hex>&listen=<64hex>'
+```
+
+| 状态 | `code` | 语义 |
+|---|---|---|
+| 401 | `invalid_listen_key` | `listen` 与记录不匹配 |
+| 410 | `ticket_expired` | 票据不存在、已过期或已被取走 |
+| 503 | `redis_unavailable` | 会话存储不可用 |
+
+副作用：无。SSE 断开**不删票**（浏览器 `EventSource` 会自动重连）。
+部署注意：nginx 需要为 `/api/qr/events` 精确匹配补 `proxy_buffering off`；本服务只负责响应头。
+
+### POST /api/qr/scan?ticket=&lt;t&gt;
+
+手机扫码后标记「有人在看」，不授权任何东西。
+
+- 鉴权：有效手机会话，任一通道即可：`HomeAuth` Cookie、`?token=`、`X-Auth-Token`、`Authorization: Bearer`。
+  校验复用 `oidc.ValidateToken`（覆盖登录会话、首方 SSO cookie、OIDC access token）。
+- 参数：`ticket`（query，必填）；请求体无。
+- 状态机：不存在 → `410 ticket_expired`；已 `confirmed` → `409 already_confirmed`；
+  已 `scanned` → 幂等 `200` 且不重复推送事件；`pending` → 置为 `scanned` 并推送一次。
+
+```bash
+curl -s -X POST 'http://localhost:19260/api/qr/scan?ticket=<64hex>' \
+  -H 'Cookie: HomeAuth=<手机会话令牌>'
+```
+
+```json
+{"status":"scanned","desktop":{"ua":"Chrome 124.0 · Linux","ip":"203.0.113.10","location":"深圳市"},"expiresIn":118}
+```
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `status` | string | 当前状态，可能为 `scanned` |
+| `desktop.ua` | string | `deviceNameFromUA` 转换后的设备名，不是原始 UA |
+| `desktop.ip` | string | 创建票据时的真实客户端 IP |
+| `desktop.location` | string | geoResolver 解析结果，失败为空串 |
+| `expiresIn` | number | 票据剩余 TTL，向上取整为秒 |
+
+| 状态 | `code` | 语义 |
+|---|---|---|
+| 401 | `unauthorized` | 手机未登录（前端据此内联渲染 TOTP 表单） |
+| 409 | `already_confirmed` | 票据已确认 |
+| 410 | `ticket_expired` | 票据不存在或已过期 |
+| 503 | `redis_unavailable` | 会话存储不可用 |
+
+副作用：`status=scanned`，记录 `phone.ua`/`phone.ip`，向该票据的 SSE 订阅者推送 `scanned`。
+
+### POST /api/qr/confirm?ticket=&lt;t&gt;
+
+手机点「确认登录」，这是唯一的授权动作。
+
+- 鉴权：同 `scan`。
+- 请求体：`{"remember": false}`，`remember` 可选，缺省/非布尔一律 false。
+- 状态机：不存在 → `410 ticket_expired`；状态不是 `scanned` → `409 invalid_state`（不允许 pending 直接确认）。
+
+```bash
+curl -s -X POST 'http://localhost:19260/api/qr/confirm?ticket=<64hex>' \
+  -H 'Cookie: HomeAuth=<手机会话令牌>' \
+  -H 'Content-Type: application/json' \
+  -d '{"remember":true}'
+# {"status":"confirmed"}
+```
+
+| 状态 | `code` | 语义 |
+|---|---|---|
+| 401 | `unauthorized` | 手机未登录 |
+| 409 | `invalid_state` | 尚未扫码，或票据已确认 |
+| 410 | `ticket_expired` | 票据不存在或已过期 |
+| 503 | `redis_unavailable` | 会话存储不可用 |
+
+副作用：
+1. 按 `sessionTTLFor(cfg, remember)` 签发 64 位十六进制会话令牌；
+2. 会话元数据记录**桌面**的 UA/IP，`deviceName` 形如 `<设备名> · 扫码`，并写 `source: "qr"`；
+3. 同设备去重按桌面 IP+UA 执行（不会误删手机自身会话）；
+4. 票据置 `confirmed`，写入 `sub`/`sid`/`remember`/令牌（令牌只存 Redis，不出现在响应里）；
+5. 推送 `confirmed` 事件；**不删除票据**，令牌由 `/api/qr/token` 取走；
+6. 审计日志 `qr: 确认登录`，字段为 ticket 前 8 位、`desktop_ip`、`phone_ip`、`remember`，不含完整票据与令牌。
+
+幂等性：已 `confirmed` 的票据再次 confirm 返回 `409 invalid_state`。
+
+### GET /api/qr/token?ticket=&lt;t&gt;&listen=&lt;k&gt;
+
+桌面领取会话令牌，一次性。
+
+- 鉴权：`ticket` + `listen` 密钥，且请求的 `User-Agent`（截断 300 字符）必须与 `desktop.ua` 原始值相等。
+- 参数：`ticket`（query，必填）、`listen`（query，必填）。
+
+```bash
+curl -s 'http://localhost:19260/api/qr/token?ticket=<64hex>&listen=<64hex>' \
+  -H 'User-Agent: Mozilla/5.0 (X11; Linux x86_64) Chrome/124.0.0.0'
+```
+
+```json
+{"token":"<64hex>","expiresIn":604800}
+```
+
+| 状态 | `code` | 语义 |
+|---|---|---|
+| 401 | `invalid_listen_key` | `listen` 不匹配 |
+| 403 | `ua_mismatch` | 请求 UA 与创建票据的桌面不一致 |
+| 409 | `not_confirmed` | 尚未确认 |
+| 410 | `ticket_expired` | 票据不存在、已过期或已被取走 |
+| 503 | `redis_unavailable` | 会话存储不可用 |
+
+副作用：`GETDEL` 原子读删票据记录，因此二次领取必定 `410`；先做状态与 UA 校验再取走，
+提前轮询不会消耗票据。审计日志 `qr: 下发会话令牌`，含 ticket 前 8 位与 `desktop_ip`，不含令牌。
+
+### POST /api/qr/close?ticket=&lt;t&gt;&listen=&lt;k&gt;
+
+桌面关闭页面时显式注销（`navigator.sendBeacon`）。
+
+- 鉴权：同 `events`（记录存在时校验 `listen`）。
+- 响应：`200 {"ok":true}`。
+- 幂等：票据不存在也返回 `200`，不外泄票据是否存在。
+
+```bash
+curl -s -X POST 'http://localhost:19260/api/qr/close?ticket=<64hex>&listen=<64hex>'
+# {"ok":true}
+```
+
+| 状态 | `code` | 语义 |
+|---|---|---|
+| 401 | `invalid_listen_key` | 记录存在但 `listen` 不匹配 |
+| 503 | `redis_unavailable` | 会话存储不可用 |
+
+副作用：删除票据记录，并从 hub 注销、通知该票据的 SSE goroutine 退出。
+只有本端点与 `/api/qr/token` 会删票；SSE 断开不删票。
+
+## 4. 内部接口（`X-Internal-Token`）
 
 `/api/internal/*` 只认 `X-Internal-Token`，不走会话鉴权。`sub` 必须等于本实例 `SSO_SUBJECT`
 （缺 `sub` → `400 invalid_sub`；非本实例用户 → `404 not_found`）。对外与内部共用同一重置实现。
@@ -381,7 +591,7 @@ curl -s 'http://localhost:19260/api/internal/sessions?sub=<SSO_SUBJECT>' \
 
 两阶段重置②，body `{code}`，响应形状与 `/api/totp/confirm` 完全一致。
 
-## 4. OIDC 端点
+## 5. OIDC 端点
 
 所有 OIDC 路径共享 CORS 头 `Access-Control-Allow-Origin: *`，`OPTIONS` 返回 `204`。issuer 由 `ISSUER` 决定。
 
@@ -488,7 +698,7 @@ RP-Initiated Logout。参数：`id_token_hint`、`post_logout_redirect_uri`（�
 curl -s -o /dev/null -D - 'http://localhost:19260/end_session?post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2F&client_id=example-app'
 ```
 
-## 5. 静态与兜底
+## 6. 静态与兜底
 
 ### GET /assets/
 
@@ -539,16 +749,22 @@ curl -s -o /dev/null -D - 'http://localhost:19260/end_session?post_logout_redire
 > 请求解析层直接拒绝为 `400 Bad Request`，旧实现在路由层回 `404`，改动前后一致；`HEAD /assets/`
 > 旧 404 / 新 200（静态目录语义）。
 
-## 6. 数据模型约定
+## 7. 数据模型约定
 
 - **ID 类型**：会话 ID / 令牌均为 64 位小写十六进制字符串；设备 ID 用同一形态；`sid` 为 16 位十六进制字符串。
 - **时间**：Redis 记录中的 `createdAt`/`lastSeenAt` 为 Unix 毫秒（字符串）；OIDC `exp`/`iat`/`auth_time` 为
   Unix 秒；HTTP `expiresIn` 为秒。时区无关（UTC 语义）。
 - **TTL**：会话勾选「记住我」为 `SESSION_DAYS*86400`（滑动）；不勾选为 `SESSION_SHORT_TTL`
   （默认 900s，绝对过期，任何请求都不延长）；access/id token `ACCESS_TTL_SEC`（默认 900s）；授权码 60s；
-  refresh 30 天；sid 记录 `max(access,refresh)`；pending 重置 300s。
+  refresh 30 天；sid 记录 `max(access,refresh)`；pending 重置 300s；扫码票据固定 120s（scan/confirm
+  用 `KEEPTTL` 更新，不延长）。
 - **枚举**：`userinfo.token_type` ∈ {`access_token`,`refresh_token`}；`introspect` 同；
-  `deviceName` 截断至 64 字符；`isLocal` ∈ {`"0"`,`"1"`}。
+  `deviceName` 截断至 64 字符；`isLocal` ∈ {`"0"`,`"1"`}；扫码票据 `status` ∈
+  {`pending`,`scanned`,`confirmed`}；扫码会话元数据 `source` ∈ {`"qr"`,`""`（普通登录不写该字段）}。
+- **扫码票据**：`qr:ticket:<sha256(ticket)>` 的值为 JSON，字段 `ticket`（公开明文，仅用于与请求比对）、
+  `listen`（`sha256(listenKey)`，私有）、`status`、`desktop`/`phone`（`{ua,ip}`，ua 截断 300 字符）、
+  `remember`（bool）、`sub`/`sid`（confirm 时写入，sid 为会话令牌 sha256 前 16 位）、`createdAt`（Unix 毫秒）、
+  `token`（confirm 时写入的会话令牌，只存 Redis，仅 `/api/qr/token` 取走）。
 - **设备标识**：`__Host-ha_device` 只存在客户端 Cookie 中；派生的 `deviceKey` 只作为进程内限速
   key，不入 Redis、不入审计日志（日志最多前 8 位）。
 
@@ -558,7 +774,8 @@ curl -s -o /dev/null -D - 'http://localhost:19260/end_session?post_logout_redire
 |---|---|---|
 | `<64hex 会话令牌>` | string | 会话身份（值 = `SSO_SUBJECT`，旧值 `HomeAuth` 读取时归一化），TTL 由 `remember` 决定 |
 | `auth:sessions` | set | 已登记会话令牌索引 |
-| `auth:session:<token>` | hash | 设备元数据（user/deviceName/ip/location/isLocal/userAgent/createdAt/lastSeenAt/remember），`remember` 缺省按 `"1"` 兼容 |
+| `auth:session:<token>` | hash | 设备元数据（user/deviceName/ip/location/isLocal/userAgent/createdAt/lastSeenAt/remember，扫码会话另有 `source="qr"`），`remember` 缺省按 `"1"` 兼容 |
+| `qr:ticket:<sha256(ticket)>` | string | 扫码票据 JSON（120s），见「数据模型约定 · 扫码票据」 |
 | `oidc:code:<sha256>` | string | 授权码记录（60s） |
 | `oidc:at:<sha256>` | string | access_token 记录（撤销判定的唯一依据） |
 | `oidc:rt:<sha256>` | string | refresh 记录（含 `chain`、`used`） |

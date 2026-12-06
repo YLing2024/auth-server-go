@@ -31,6 +31,12 @@ const (
 	kindInternalDelete
 	kindInternalTotpReset
 	kindInternalTotpConfirm
+	kindQrCreate
+	kindQrEvents
+	kindQrScan
+	kindQrConfirm
+	kindQrToken
+	kindQrClose
 	kindOIDC
 	kindAsset
 	kindRoot
@@ -72,6 +78,13 @@ var routeTable = []routeSpec{
 	{http.MethodDelete, "/api/internal/sessions/{id}", kindInternalDelete},
 	{http.MethodPost, "/api/internal/totp/reset", kindInternalTotpReset},
 	{http.MethodPost, "/api/internal/totp/confirm", kindInternalTotpConfirm},
+
+	{http.MethodPost, "/api/qr/create", kindQrCreate},
+	{http.MethodGet, "/api/qr/events", kindQrEvents},
+	{http.MethodPost, "/api/qr/scan", kindQrScan},
+	{http.MethodPost, "/api/qr/confirm", kindQrConfirm},
+	{http.MethodGet, "/api/qr/token", kindQrToken},
+	{http.MethodPost, "/api/qr/close", kindQrClose},
 
 	{"", "/.well-known/openid-configuration", kindOIDC},
 	{"", "/authorize", kindOIDC},
@@ -126,6 +139,18 @@ func (s *Server) handlerFor(k routeKind) http.HandlerFunc {
 		return s.handleInternalTotpReset
 	case kindInternalTotpConfirm:
 		return s.handleInternalTotpConfirm
+	case kindQrCreate:
+		return s.handleQrCreate
+	case kindQrEvents:
+		return s.handleQrEvents
+	case kindQrScan:
+		return s.handleQrScan
+	case kindQrConfirm:
+		return s.handleQrConfirm
+	case kindQrToken:
+		return s.handleQrToken
+	case kindQrClose:
+		return s.handleQrClose
 	case kindOIDC:
 		return s.handleRoot
 	case kindAsset:

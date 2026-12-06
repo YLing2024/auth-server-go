@@ -40,6 +40,10 @@ type Server struct {
 
 	geo *geoResolver
 
+	// qrHub fans QR state changes out to SSE subscribers; it is process-local,
+	// see qr_hub.go for the single-replica constraint.
+	qrHub *qrHub
+
 	mux     *http.ServeMux
 	handler http.Handler
 	assets  fs.FS
@@ -68,6 +72,7 @@ func New(cfg *config.Config, store *redis.Store, provider *oidc.Provider, public
 		globalLimiter:  totp.NewGlobalCounter(cfg.RateLimitGlobalMax, 5*time.Minute),
 		fpRotator:      newFingerprintRotator(),
 		geo:            newGeoResolver(cfg.GeoIPURL, store),
+		qrHub:          newQrHub(),
 		subject:        cfg.Subject,
 		legacySubjects: map[string]bool{},
 	}
