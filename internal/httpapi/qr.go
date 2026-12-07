@@ -546,6 +546,10 @@ func (s *Server) handleQrToken(w http.ResponseWriter, r *http.Request) {
 		"ticket", qrAuditID(ticket),
 		"desktop_ip", rec.Desktop.IP,
 	)
+	// 与 /api/login 一致：把会话种进 HomeAuth cookie。裸访问扫码时前端不会拿
+	// 响应体里的 token 去拼 URL，只靠这条 cookie 让 /api/me 认出已登录；
+	// 业务站链路仍然走 /authorize 消费令牌，不受影响。
+	s.oidc.SetSessionCookie(w, final.Token, expiresIn)
 	writeJSON(w, http.StatusOK, qrTokenBody{Token: final.Token, ExpiresIn: expiresIn})
 }
 

@@ -73,3 +73,57 @@ func TestLoginSetsHomeAuthCookie(t *testing.T) {
 		t.Fatalf("/api/me = %+v, want authenticated linden", got)
 	}
 }
+
+// TestQrTokenSetsHomeAuthCookie pins the same bare-access guarantee for the QR
+// path: a desktop that redeems a confirmed ticket must receive the HomeAuth
+// cookie, because the browser never puts the body token into the URL. Removing
+// SetSessionCookie from handleQrToken turns this red — and that regression is
+// exactly what shipped once: TOTP logged in on a bare visit while QR silently
+// stayed on the QR page because /api/me could not see a session.
+func TestQrTokenSetsHomeAuthCookie(t *testing.T) {
+	s, fake := newQrTestServer(t)
+	phone := seedSession(t, s, fake)
+	create := createTicket(t, s)
+	scanAndConfirm(t, s, phone, create)
+
+	target := "/api/qr/token?ticket=" + create.Ticket + "&listen=" + create.ListenKey
+	rec := qrCall(t, s, http.MethodGet, target, "", withUA(qrTestDesktopUA))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token = %d %s", rec.Code, rec.Body.String())
+	}
+	body := decodeBody[qrTokenBody](t, rec)
+	if body.Token == "" || len(body.Token) != 64 {
+		t.Fatalf("token = %q, want 64 hex chars", body.Token)
+	}
+
+	var homeAuth string
+	for _, c := range rec.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(c, "HomeAuth=") {
+			homeAuth = c
+		}
+	}
+	if homeAuth == "" {
+		t.Fatal("qr token response has no HomeAuth Set-Cookie")
+	}
+	if !strings.HasPrefix(homeAuth, "HomeAuth="+body.Token+";") {
+		t.Fatalf("HomeAuth value = %q, want the redeemed token", homeAuth)
+	}
+	for _, attr := range []string{"Path=/", "HttpOnly", "SameSite=Lax"} {
+		if !strings.Contains(homeAuth, attr) {
+			t.Errorf("HomeAuth cookie %q missing %q", homeAuth, attr)
+		}
+	}
+	if strings.Contains(homeAuth, "Domain=") {
+		t.Errorf("HomeAuth cookie %q must be host-only (no Domain)", homeAuth)
+	}
+
+	// The cookie just written must satisfy /api/me for the desktop.
+	me := qrCall(t, s, http.MethodGet, "/api/me", "",
+		func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "HomeAuth", Value: body.Token}) })
+	if me.Code != http.StatusOK {
+		t.Fatalf("/api/me = %d %s", me.Code, me.Body.String())
+	}
+	if got := decodeBody[meSignedIn](t, me); !got.Authenticated || got.Subject != "linden" {
+		t.Fatalf("/api/me = %+v, want authenticated linden", got)
+	}
+}
