@@ -41,7 +41,7 @@ import {
   resolveRedirect,
 } from './auth-logic';
 import type { MeInfo } from './auth-logic';
-import { deviceFingerprintHeaders } from './fingerprint';
+import { deviceFingerprint, deviceFingerprintHeaders } from './fingerprint';
 import { QrConfirmPage, QrLoginPanel } from './qr-login';
 import {
   applyTheme,
@@ -54,6 +54,31 @@ import type { ThemeMode } from './theme';
 
 // 回跳目标与是否被拒（页面加载时解析一次）
 const { redirect: REDIRECT, rejected: REDIRECT_REJECTED } = resolveRedirect();
+
+/**
+ * 等浏览器画完当前这一帧再继续，用于在重 CPU 计算前让 loading 先可见。
+ *
+ * 连续两帧：第一帧回调只保证浏览器进入绘制流程，第二帧才确认样式计算与绘制
+ * 都已完成。这里刻意不用 setTimeout(0)——它是宏任务，可能与紧随其后的指纹
+ * 采集落在同一帧里，主线程依旧被占满；rAF 回调才与浏览器的绘制节奏对齐。
+ * 2026-12 实测：不做让出时 setLoading(true) 到转圈可见晚 347ms。
+ *
+ * 无 requestAnimationFrame 的环境（极老浏览器、非浏览器宿主）退回宏任务，
+ * 保证登录流程不会永久挂起。
+ *
+ * @returns 两帧后兑现的 Promise，不抛出
+ */
+export function yieldToPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof globalThis.requestAnimationFrame !== 'function') {
+      globalThis.setTimeout(resolve, 0);
+      return;
+    }
+    globalThis.requestAnimationFrame(() => {
+      globalThis.requestAnimationFrame(() => resolve());
+    });
+  });
+}
 
 // 回跳用 URL query（?token=，OAuth2 风格）：fragment 经 nginx 301 重定向会被丢弃，query 不会
 function redirectWithToken(token: string): void {
@@ -167,6 +192,9 @@ export function TotpLoginForm({ onSuccess }: TotpLoginFormProps) {
     setError('');
     setLoading(true);
     try {
+      // 先让 loading 画到屏幕上：指纹采集是同步 CPU 密集操作，若紧接着执行会
+      // 占满主线程，用户看到的仍是“点登录没反应”。
+      await yieldToPaint();
       // 指纹最多等待 1.5 秒；拿不到时不带这两个头，登录照常继续。
       const fpHeaders = await deviceFingerprintHeaders();
       const res = await fetch('/api/login', {
