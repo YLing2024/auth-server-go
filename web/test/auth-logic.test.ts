@@ -5,11 +5,34 @@ import {
   formatDateTime,
   formatExpiry,
   hasOidcParams,
+  isBareAccess,
   isSessionExpired,
   landingView,
   remainingMinutes,
   rememberDays,
+  staleTokenURL,
 } from '../src/auth-logic.ts';
+
+test('isBareAccess：只有 / 与空串算裸访问，业务回跳不算', () => {
+  assert.equal(isBareAccess('/'), true);
+  assert.equal(isBareAccess(''), true);
+  assert.equal(isBareAccess('/authorize?client_id=x'), false);
+  assert.equal(isBareAccess('/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2F'), false);
+  assert.equal(isBareAccess('https://app.example.com/'), false);
+});
+
+test('staleTokenURL：裸访问抹掉遗留 token，OIDC / 扫码流程一律不动', () => {
+  assert.equal(staleTokenURL('?token=abc', ''), '');
+  assert.equal(staleTokenURL('', ''), null);
+  assert.equal(staleTokenURL('?foo=bar', ''), null);
+  assert.equal(staleTokenURL('?foo=bar&token=abc', ''), '?foo=bar');
+  // OIDC 流程与扫码确认页有各自的令牌处理，绝不能改地址
+  assert.equal(staleTokenURL('?client_id=x&token=abc', ''), null);
+  assert.equal(staleTokenURL('?redirect=%2F&token=abc', ''), null);
+  assert.equal(staleTokenURL('?token=abc', '#qr=' + 'a'.repeat(64)), null);
+  // 普通锚点原样保留
+  assert.equal(staleTokenURL('?token=abc', '#view'), '#view');
+});
 
 test('hasOidcParams：client_id / redirect_uri / state / redirect 任一出现即为 OIDC 流程', () => {
   assert.equal(hasOidcParams(''), false);

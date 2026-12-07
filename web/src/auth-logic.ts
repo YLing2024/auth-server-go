@@ -559,6 +559,39 @@ export function hasOidcParams(search: string, hash = ''): boolean {
   return OIDC_QUERY_PARAMS.some((key) => params.has(key));
 }
 
+/**
+ * isBareAccess 判断登录页是否「裸访问」。
+ *
+ * 裸访问指没有可回跳的业务地址：`resolveRedirect()` 把空值或本页 `/` 都归为
+ * `REDIRECT`。此时登录成功后不能再拼 `?token=` 跳转（令牌会永久留在地址栏），
+ * 而应凭服务端刚下发的 cookie 就地切换成已登录视图。
+ *
+ * @param redirect resolveRedirect() 得到的回跳目标
+ * @returns true 表示裸访问，登录后不跳转
+ */
+export function isBareAccess(redirect: string): boolean {
+  return redirect === '' || redirect === '/';
+}
+
+/**
+ * staleTokenURL 计算裸访问时清理地址栏遗留 `?token=` 的目标。
+ *
+ * 只处理裸访问（无 OIDC 参数、无有效 #qr=），避免误伤 /authorize 与扫码确认
+ * 流程；只改 URL 显示，不触碰 cookie。调用方拿返回值做 history.replaceState。
+ *
+ * @param search location.search，例如 `?token=…`
+ * @param hash location.hash，原样保留
+ * @returns 新的 search+hash；无需清理时返回 null
+ */
+export function staleTokenURL(search: string, hash: string): string | null {
+  if (hasOidcParams(search, hash)) return null;
+  const params = new URLSearchParams(search);
+  if (!params.has('token')) return null;
+  params.delete('token');
+  const query = params.toString();
+  return (query ? '?' + query : '') + hash;
+}
+
 // landingView 是唯一决定渲染哪个视图的纯函数。
 // authenticated 为 null/undefined 表示 /api/me 尚未返回。
 /**

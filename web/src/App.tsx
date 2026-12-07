@@ -35,10 +35,12 @@ import {
   formatDateTime,
   formatExpiry,
   hasOidcParams,
+  isBareAccess,
   isSessionExpired,
   landingView,
   parseQrTicket,
   resolveRedirect,
+  staleTokenURL,
 } from './auth-logic';
 import type { MeInfo } from './auth-logic';
 import { deviceFingerprint, deviceFingerprintHeaders } from './fingerprint';
@@ -337,8 +339,15 @@ export function TotpLoginForm({ onSuccess }: TotpLoginFormProps) {
  * 避免未使用的页面在后台不断创建票据。
  *
  * @param mode 主题模式
+ * @param onSignedIn 登录成功回调：裸访问切已登录视图，其余按 redirect 回跳
  */
-function LoginPage({ mode }: { mode: ThemeMode }) {
+function LoginPage({
+  mode,
+  onSignedIn,
+}: {
+  mode: ThemeMode;
+  onSignedIn: (token: string) => void;
+}) {
   const { token } = theme.useToken();
   const [tab, setTab] = useState('totp');
   return (
@@ -359,12 +368,12 @@ function LoginPage({ mode }: { mode: ThemeMode }) {
             {
               key: 'totp',
               label: '动态码',
-              children: <TotpLoginForm onSuccess={redirectWithToken} />,
+              children: <TotpLoginForm onSuccess={onSignedIn} />,
             },
             {
               key: 'qr',
               label: '扫码',
-              children: tab === 'qr' ? <QrLoginPanel onToken={redirectWithToken} /> : null,
+              children: tab === 'qr' ? <QrLoginPanel onToken={onSignedIn} /> : null,
             },
           ]}
         />
@@ -526,6 +535,15 @@ function AuthLanding({ mode }: { mode: ThemeMode }) {
   const [me, setMe] = useState<MeInfo | undefined>(undefined);
 
   useEffect(() => {
+    // 擦掉旧版本留在地址栏的 ?token=…：仅限裸访问，避免误伤 /authorize 与扫码。
+    // 只改地址显示，不动 cookie；令牌早已写进 Redis，清理后刷新仍可用。
+    const next = staleTokenURL(search, hash);
+    if (next !== null) {
+      window.history.replaceState(null, '', window.location.pathname + next);
+    }
+  }, [search, hash]);
+
+  useEffect(() => {
     // OIDC 流程与扫码确认页各自处理登录，不做裸访问的会话探测。
     if (oidcFlow || qrTicket) return;
     let alive = true;
@@ -554,6 +572,26 @@ function AuthLanding({ mode }: { mode: ThemeMode }) {
     setMe({ authenticated: false });
     message.warning('会话已过期');
   }, [message]);
+
+  const onSignedIn = useCallback(async (token: string): Promise<void> => {
+    // /authorize 与外部 ?redirect= 是业务站登录主链路，必须保持拼 token 回跳。
+    if (!isBareAccess(REDIRECT)) {
+      redirectWithToken(token);
+      return;
+    }
+    // 裸访问：服务端已在 /api/login 种下 HomeAuth，凭 cookie 拉一次 /api/me，
+    // 拿到展示信息后切到已登录视图，地址栏不再出现 token。
+    try {
+      const res = await fetch('/api/me', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<MeInfo>;
+      setMe(res.ok && data.authenticated === true ? (data as MeInfo) : { authenticated: false });
+    } catch {
+      setMe({ authenticated: false });
+    }
+  }, []);
 
   const onLogout = useCallback(async (): Promise<boolean> => {
     try {
@@ -584,7 +622,7 @@ function AuthLanding({ mode }: { mode: ThemeMode }) {
   if (view === 'signed-in' && me) {
     return <SignedInPage mode={mode} me={me} onLogout={onLogout} onExpired={onExpired} />;
   }
-  return <LoginPage mode={mode} />;
+  return <LoginPage mode={mode} onSignedIn={onSignedIn} />;
 }
 
 export default function App() {
