@@ -769,6 +769,82 @@ func TestQrCloseDeletesTicket(t *testing.T) {
 	}
 }
 
+// TestQrCloseRevokesIssuedSession is the regression guard for the orphaned
+// session: a desktop that closes the page between confirm and GET /api/qr/token
+// must not leave a live, unclaimed token behind. GETDEL never runs in that
+// sequence, so close itself has to revoke the session before deleting the ticket.
+func TestQrCloseRevokesIssuedSession(t *testing.T) {
+	s, fake := newQrTestServer(t)
+	phone := seedSession(t, s, fake)
+	create := createTicket(t, s)
+	scanAndConfirm(t, s, phone, create)
+
+	// Read the confirmed record before closing: the token only lives there and
+	// in the session keys, so it is the handle needed to assert the revocation.
+	fake.mu.Lock()
+	var confirmed qrTicket
+	_ = json.Unmarshal([]byte(fake.strings[qrTicketKey(create.Ticket)]), &confirmed)
+	fake.mu.Unlock()
+	if confirmed.Token == "" {
+		t.Fatal("confirm did not store a session token on the ticket")
+	}
+
+	rec := qrCall(t, s, http.MethodPost, "/api/qr/close?ticket="+create.Ticket+"&listen="+create.ListenKey, "")
+	if rec.Code != http.StatusOK || !decodeBody[qrOKBody](t, rec).OK {
+		t.Fatalf("close = %d %s", rec.Code, rec.Body.String())
+	}
+
+	fake.mu.Lock()
+	_, tokenLeft := fake.strings[confirmed.Token]
+	inIndex := fake.sets[sessionIndexKey][confirmed.Token]
+	_, ticketLeft := fake.strings[qrTicketKey(create.Ticket)]
+	_, phoneLeft := fake.strings[phone]
+	fake.mu.Unlock()
+	if tokenLeft {
+		t.Fatal("close left the issued session token in Redis")
+	}
+	if inIndex {
+		t.Fatal("close left the issued session token in auth:sessions")
+	}
+	if ticketLeft {
+		t.Fatal("close left the ticket in Redis")
+	}
+	// Revocation is scoped to the unclaimed desktop token: the phone's own
+	// session, which confirmed the login, must survive.
+	if !phoneLeft {
+		t.Fatal("close revoked the phone's own session")
+	}
+}
+
+// TestQrCloseAfterTokenRedemption pins the other side of the close contract:
+// once the desktop has redeemed the token the ticket is already gone (GETDEL), so
+// close must answer an idempotent 200 without panicking and must not revoke the
+// session the desktop now holds.
+func TestQrCloseAfterTokenRedemption(t *testing.T) {
+	s, fake := newQrTestServer(t)
+	phone := seedSession(t, s, fake)
+	create := createTicket(t, s)
+	scanAndConfirm(t, s, phone, create)
+
+	rec := qrCall(t, s, http.MethodGet, "/api/qr/token?ticket="+create.Ticket+"&listen="+create.ListenKey, "", withUA(qrTestDesktopUA))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token = %d %s", rec.Code, rec.Body.String())
+	}
+	token := decodeBody[qrTokenBody](t, rec).Token
+
+	rec = qrCall(t, s, http.MethodPost, "/api/qr/close?ticket="+create.Ticket+"&listen="+create.ListenKey, "")
+	if rec.Code != http.StatusOK || !decodeBody[qrOKBody](t, rec).OK {
+		t.Fatalf("close after redemption = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+
+	fake.mu.Lock()
+	_, alive := fake.strings[token]
+	fake.mu.Unlock()
+	if !alive {
+		t.Fatal("close revoked the session the desktop already redeemed")
+	}
+}
+
 // TestQrPhoneRequiresSession pins the 401 that makes the phone page render its
 // inline TOTP form.
 func TestQrPhoneRequiresSession(t *testing.T) {

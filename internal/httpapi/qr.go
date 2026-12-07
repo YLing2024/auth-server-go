@@ -571,6 +571,17 @@ func (s *Server) handleQrClose(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusUnauthorized, errorBody{Code: "invalid_listen_key", Message: "订阅密钥无效"})
 			return
 		}
+		// A confirmed ticket carries the session it minted. The desktop can close
+		// the page between confirm and GET /api/qr/token, and GETDEL is the only
+		// other path that removes the token: without this revocation the unclaimed
+		// token would stay valid for its full TTL. Revoke before deleting the
+		// ticket so the ticket remains the source of the token to revoke; a failed
+		// revocation is best effort and must not break close's idempotent 200.
+		if rec.Token != "" {
+			s.revokeSession(r.Context(), rec.Token)
+			// Only the ticket prefix is logged; the token must never reach a log.
+			s.log().Info("qr: 关闭页面撤销未领取的会话", "ticket", qrAuditID(ticket))
+		}
 		key := qrTicketKey(ticket)
 		if err := s.store.Client().Del(r.Context(), key).Err(); err != nil {
 			s.log().Error("qr: 删除票据失败", "error", err)
