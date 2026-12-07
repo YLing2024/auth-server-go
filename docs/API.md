@@ -557,8 +557,15 @@ curl -s -X POST 'http://localhost:19260/api/qr/close?ticket=<64hex>&listen=<64he
 | 401 | `invalid_listen_key` | 记录存在但 `listen` 不匹配 |
 | 503 | `redis_unavailable` | 会话存储不可用 |
 
-副作用：删除票据记录，并从 hub 注销、通知该票据的 SSE goroutine 退出。
-只有本端点与 `/api/qr/token` 会删票；SSE 断开不删票。
+副作用：
+1. 若票据已 `confirmed` 且记录里带有该次确认签发的会话令牌（即桌面尚未调用 `/api/qr/token` 领取），
+   先撤销该会话（删会话键、`auth:sessions` 成员、会话元数据，并连带撤销派生的 SSO/sid 令牌），
+   再删除票据记录 —— 否则「确认后立刻关页面」会留下一条无人持有、却在 TTL 内仍然有效的会话。
+   撤销是 best-effort：失败只记日志，不改变本端点的幂等 `200` 语义。
+2. 删除票据记录，并从 hub 注销、通知该票据的 SSE goroutine 退出。
+
+只有本端点与 `/api/qr/token` 会删票；SSE 断开不删票。桌面已通过 `/token` 取走令牌后，票据已随之
+消失（`GETDEL`），此时再调本端点返回 `200` 且**不会**撤销桌面已持有的会话。
 
 ## 4. 内部接口（`X-Internal-Token`）
 
