@@ -161,6 +161,12 @@ export function TotpLoginForm({ onSuccess }: TotpLoginFormProps) {
   );
   const [setup, setSetup] = useState<{ secret: string; otpauthUri?: string } | null>(null);
 
+  useEffect(() => {
+    // 表单挂载即预采集（只在本机计算，不发送任何请求），用户输完 6 位数字时
+    // 指纹通常已进 fingerprint.ts 的缓存；不 await，采集失败也由该模块静默兜底。
+    void deviceFingerprint();
+  }, []);
+
   // 自动聚焦第一格：挂载后、以及每次提交结束（loading 落回 false / 重挂载清空）后重新聚焦
   useEffect(() => {
     if (!loading) {
