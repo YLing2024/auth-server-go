@@ -386,12 +386,14 @@ export function QrConfirmPage({ ticket, renderLogin }: QrConfirmPageProps) {
     async (inlineToken?: string) => {
       setPhase('checking');
       setError('');
-      const url =
-        '/api/qr/scan?ticket=' +
-        encodeURIComponent(ticket) +
-        (inlineToken ? '&token=' + encodeURIComponent(inlineToken) : '');
+      // 内联登录拿到的令牌走请求头而不是 query，避免会话令牌进入访问日志。
+      const headers: Record<string, string> = inlineToken ? { 'X-Auth-Token': inlineToken } : {};
       try {
-        const res = await fetch(url, { method: 'POST', credentials: 'same-origin' });
+        const res = await fetch('/api/qr/scan?ticket=' + encodeURIComponent(ticket), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers,
+        });
         const data = (await res.json().catch(() => ({}))) as QrScanResponse;
         if (res.ok && data.status === 'scanned') {
           sessionToken.current = inlineToken ?? null;
@@ -460,15 +462,13 @@ export function QrConfirmPage({ ticket, renderLogin }: QrConfirmPageProps) {
   async function confirm(): Promise<void> {
     setPhase('confirming');
     setError('');
-    const base = '/api/qr/confirm?ticket=' + encodeURIComponent(ticket);
-    const url = sessionToken.current
-      ? base + '&token=' + encodeURIComponent(sessionToken.current)
-      : base;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (sessionToken.current) headers['X-Auth-Token'] = sessionToken.current;
     try {
-      const res = await fetch(url, {
+      const res = await fetch('/api/qr/confirm?ticket=' + encodeURIComponent(ticket), {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ remember }),
       });
       const data = (await res.json().catch(() => ({}))) as QrConfirmResponse;
