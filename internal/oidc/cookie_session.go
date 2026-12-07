@@ -108,6 +108,14 @@ func (p *Provider) readTTL(ctx context.Context, key string, remember bool) int {
 	return n
 }
 
+// SetSessionCookie writes the HomeAuth cookie for a freshly issued login
+// session. It mirrors ClearSessionCookie: host-only (no Domain), so one
+// auth-centre session never leaks to sibling sites. The attributes come from
+// the same cookieHeader used by /authorize, keeping both paths byte-identical.
+func (p *Provider) SetSessionCookie(w http.ResponseWriter, token string, maxAge int) {
+	w.Header().Add("Set-Cookie", p.cookieHeader(token, maxAge, ""))
+}
+
 // ClearSessionCookie expires the HomeAuth cookie on the current host and on any
 // registered client cookie domain that matches it. Logout calls it even when
 // Redis is down so the browser stops presenting a dead token.

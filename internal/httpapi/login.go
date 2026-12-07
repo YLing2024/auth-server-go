@@ -211,6 +211,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err := s.dedupSameDeviceSessions(ctx, token, r); err != nil {
 		s.log().Error("login: 同设备去重失败", "error", err)
 	}
+	// 裸访问登录后 /api/me 靠这条 cookie 认人；它与 /authorize 成功分支的属性
+	// 完全一致。响应体里的 token 为兼容旧调用方保留，浏览器不再使用。
+	s.oidc.SetSessionCookie(w, token, int(ttl/time.Second))
 	writeJSON(w, http.StatusOK, loginBody{Token: token, ExpiresIn: int(ttl / time.Second)})
 }
 
